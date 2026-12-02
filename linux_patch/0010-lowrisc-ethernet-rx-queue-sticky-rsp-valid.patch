@@ -1,0 +1,266 @@
+--- a/drivers/net/ethernet/lowrisc/lowrisc_100MHz.c
++++ b/drivers/net/ethernet/lowrisc/lowrisc_100MHz.c
+@@ -1,4 +1,6 @@
+-/* lowrisc_100MHz.c */
++/* lowrisc_100MHz.c - driver for the DMA Ethernet controller (pulp-ethernet
++ * cl/rx-queue): RX frame-length queue, sticky RSP_VALID, RX FIFO in SRAM.
++ * Works for every RX FIFO depth: frame lengths are read from the queue. */
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/mii.h>
+@@ -25,6 +27,8 @@
+ #include <linux/mdio-gpio.h>
+ #include <linux/if_arp.h>
+ #include "lowrisc_100MHz.h"
++#include <asm/csr.h>
++
+ 
+ #define DRIVER_AUTHOR   "WOOJUNG HUH <woojung.huh@microchip.com>"
+ #define DRIVER_DESC     "Microchip LAN8720 PHY driver"
+@@ -41,6 +45,12 @@
+ #define REQ_READY_TIMEOUT (200*HZ)
+ #define PHY_TIMEOUT       (500*HZ)
+ #define RSP_VALID_TIMEOUT (500*HZ)
++/* TX completion poll limit (iterations). A frame that times out has in
++ * practice been sent, so it is not resent (resending sent it twice). */
++#define TX_DONE_TIMEOUT   2000
++/* Byte offset (mod 8) of a received frame in the skb. With 6, the UDP payload
++ * is 8-byte aligned, so copy_to_user copies words instead of bytes. */
++#define RX_SKB_OFFSET     6
+ 
+ struct net_local {
+   struct mdiobb_ctrl ctrl; /* must be first for bitbang driver to work */
+@@ -70,13 +80,13 @@
+   *eth_base = data;
+ }
+ 
+-static volatile inline int eth_read(struct net_local *priv, size_t addr)
++static inline int eth_read(struct net_local *priv, size_t addr)
+ {
+   volatile uint32_t *eth_base = (volatile uint32_t *)((char *)priv->ioaddr + addr);
+   return *eth_base;
+ }
+ 
+-void print_regs(struct net_local *priv)
++static void print_regs(struct net_local *priv)
+ {
+   uint32_t regs[23] = {0};
+   uint8_t i = 0;
+@@ -118,14 +128,15 @@
+ }
+ 
+ /*
+- * Wait for the 63-cycle rsp_valid pulse in eth_idma_wrap.sv to return to 0
+- * so that:
+- *   1) the next TX or RX DMA never sees a stale RSP_VALID == 1, and
+- *   2) framing_top.sv's 3-stage phy_rx_clk synchronizer has cleared rx_complete.
++ * Acknowledge a DMA completion. RSP_VALID stays set until software clears it;
++ * the clear is edge-detected in hardware, so write 1 then 0. Then wait until
++ * RSP_VALID reads 0, so the next TX or RX DMA never sees a stale completion.
+  */
+ static inline void lowrisc_wait_rsp_clear(struct net_local *priv)
+ {
+   uint32_t clear_timeout = RSP_VALID_TIMEOUT;
++  eth_write(priv, VALID_CLR_OFFSET, 1);
++  eth_write(priv, VALID_CLR_OFFSET, 0);
+   while (eth_read(priv, RSP_VALID_OFFSET) && clear_timeout > 0)
+     clear_timeout--;
+ }
+@@ -365,7 +376,7 @@
+   return err;
+ }
+ 
+-void lowrisc_set_idma_for_rx(struct net_local *priv, void *ptr)
++static void lowrisc_set_idma_for_rx(struct net_local *priv, void *ptr)
+ {
+   eth_write(priv, SRC_ADDR_OFFSET, 0);
+   eth_write(priv, DST_ADDR_OFFSET, virt_to_phys(ptr));
+@@ -401,19 +412,20 @@
+   }
+ 
+   rnd = ((len - 1) | 7) + 1; /* Round up to multiple of 8 */
+-  skb = netdev_alloc_skb(ndev, rnd + 8);
++  skb = netdev_alloc_skb(ndev, rnd + 16);
+   if (unlikely(!skb)) {
+     ndev->stats.rx_dropped++;
+     return NULL;
+   }
+ 
+   align_skb_data(skb);
++  skb_reserve(skb, RX_SKB_OFFSET);
+   lowrisc_set_idma_for_rx(priv, skb->data);
+ 
+   while (!eth_read(priv, REQ_READY_OFFSET)) {
+     if (!rx_timeout) {
+       dev_kfree_skb_any(skb);
+-      pr_err("Timeout waiting for RX REQ_READY\n");
++      net_dbg_ratelimited("lowrisc-eth: RX REQ_READY timeout\n");
+       ndev->stats.rx_errors++;
+       return NULL;
+     }
+@@ -431,7 +443,7 @@
+   lowrisc_wait_rsp_clear(priv);
+ 
+   if (unlikely(valid_timeout == 0)) {
+-    pr_err("DMA RX timed out waiting for RSP_VALID\n");
++    net_dbg_ratelimited("lowrisc-eth: RX RSP_VALID timeout\n");
+     dev_kfree_skb_any(skb);
+     ndev->stats.rx_errors++;
+     return NULL;
+@@ -484,7 +496,7 @@
+   return rx_count;
+ }
+ 
+-irqreturn_t lowrisc_ether_isr(int irq, void *priv_id)
++static irqreturn_t lowrisc_ether_isr(int irq, void *priv_id)
+ {
+   struct net_local *priv = priv_id;
+ 
+@@ -561,7 +573,7 @@
+   return 0;
+ }
+ 
+-void lowrisc_set_idma_for_tx(struct net_local *priv, unsigned char *ptr, int len)
++static void lowrisc_set_idma_for_tx(struct net_local *priv, unsigned char *ptr, int len)
+ {
+   eth_write(priv, SRC_ADDR_OFFSET, virt_to_phys(ptr));
+   eth_write(priv, DST_ADDR_OFFSET, 0);
+@@ -574,48 +586,34 @@
+ {
+   struct net_local *priv = netdev_priv(ndev);
+   unsigned int len = new_skb->len;
+-  unsigned char *aligned_buf = NULL;
+-  unsigned char *aligned_ptr = NULL;
+   uint32_t tx_timeout = REQ_READY_TIMEOUT;
+-  uint32_t phy_timeout = PHY_TIMEOUT;
++  uint32_t done_timeout = TX_DONE_TIMEOUT;
+   struct sk_buff *rx_skb = NULL;
+   unsigned long flags;
+ 
+-  if (((uintptr_t)new_skb->data & 7) != 0) {
+-    aligned_buf = kmalloc(len + 8, GFP_ATOMIC);
+-    if (unlikely(!aligned_buf)) {
+-      pr_err("Failed to allocate aligned buffer for TX\n");
+-      return NETDEV_TX_BUSY;
+-    }
+-    aligned_ptr = (unsigned char *)ALIGN((uintptr_t)aligned_buf, 8);
+-    memcpy(aligned_ptr, new_skb->data, len);
+-  } else {
+-    aligned_ptr = new_skb->data;
+-  }
+-
++  /* The DMA engine reads the frame directly from skb->data; it handles an
++   * unaligned source address, so no bounce copy is needed. */
+   spin_lock_irqsave(&priv->dma_lock, flags);
+ 
+-  /* Ensure any prior RSP_VALID pulse has finished */
++  /* Ensure any previous completion has been acknowledged */
+   lowrisc_wait_rsp_clear(priv);
+ 
+   /*
+-   * Never start a TX DMA while rx_complete (RSR_RECV_DONE_MASK) is 1,
+-   * because eth_idma_wrap.sv overrides idma_reg_req.length = eth_len
+-   * and TX's rsp_valid pulse would clear rx_complete without draining RX!
++   * Never start a TX DMA while a received frame is waiting
++   * (RSR_RECV_DONE_MASK): the DMA length register then holds the RX
++   * frame length. Drain one RX frame first.
+    */
+   if (eth_read(priv, RSR_OFFSET) & RSR_RECV_DONE_MASK)
+     rx_skb = lowrisc_rx_one_locked(priv);
+ 
+-  lowrisc_set_idma_for_tx(priv, aligned_ptr, len);
++  lowrisc_set_idma_for_tx(priv, new_skb->data, len);
+ 
+   while (!eth_read(priv, REQ_READY_OFFSET)) {
+     if (!tx_timeout) {
+       spin_unlock_irqrestore(&priv->dma_lock, flags);
+       if (rx_skb)
+         netif_rx_ni(rx_skb);
+-      pr_err("Timeout waiting for TX REQ_READY\n");
+-      if (aligned_buf)
+-        kfree(aligned_buf);
++      net_dbg_ratelimited("lowrisc-eth: TX REQ_READY timeout\n");
+       return NETDEV_TX_BUSY;
+     }
+     tx_timeout--;
+@@ -623,36 +621,33 @@
+ 
+   eth_write(priv, REQ_VALID_OFFSET, 1);
+ 
+-  while (phy_timeout > 0) {
+-    if (eth_read(priv, RSP_VALID_OFFSET)) {
+-      lowrisc_wait_rsp_clear(priv);
+-      spin_unlock_irqrestore(&priv->dma_lock, flags);
+-
+-      if (rx_skb)
+-        netif_rx_ni(rx_skb);
+-
+-      if (aligned_buf)
+-        kfree(aligned_buf);
+-
+-      skb_tx_timestamp(new_skb);
+-      ndev->stats.tx_bytes += len;
+-      ndev->stats.tx_packets++;
+-      dev_consume_skb_any(new_skb);
+-      return NETDEV_TX_OK;
+-    }
+-    phy_timeout--;
++  while (done_timeout > 0) {
++    if (eth_read(priv, RSP_VALID_OFFSET))
++      break;
++    done_timeout--;
+   }
+ 
++  if (done_timeout > 0)
++    lowrisc_wait_rsp_clear(priv);
+   spin_unlock_irqrestore(&priv->dma_lock, flags);
+ 
+   if (rx_skb)
+     netif_rx_ni(rx_skb);
+ 
+-  pr_err("DMA TX timed out\n");
+-  if (aligned_buf)
+-    kfree(aligned_buf);
++  if (unlikely(done_timeout == 0)) {
++    /* Completion not seen in time; the frame has in practice been sent,
++     * so count the timeout but do not resend. */
++    ndev->stats.tx_errors++;
++    net_dbg_ratelimited("lowrisc-eth: TX completion timeout\n");
++    dev_consume_skb_any(new_skb);
++    return NETDEV_TX_OK;
++  }
+ 
+-  return NETDEV_TX_BUSY;
++  skb_tx_timestamp(new_skb);
++  ndev->stats.tx_bytes += len;
++  ndev->stats.tx_packets++;
++  dev_consume_skb_any(new_skb);
++  return NETDEV_TX_OK;
+ }
+ 
+ static int lowrisc_mii_ioctl(struct net_device *netdev, struct ifreq *ifr, int cmd)
+@@ -712,7 +707,7 @@
+   unsigned char mac_address[7];
+   int rc = 0;
+ 
+-  printk("ETH-IDMA IP Kernel Driver V 0.5\n");
++  printk("ETH-IDMA IP Kernel Driver V 0.6\n");
+   lowrisc_ethernet = platform_get_resource(ofdev, IORESOURCE_MEM, 0);
+ 
+   ndev = alloc_etherdev(sizeof(struct net_local));
+@@ -768,13 +763,13 @@
+ };
+ MODULE_DEVICE_TABLE(of, lowrisc_100MHz_of_match);
+ 
+-void lowrisc_100MHz_free(struct platform_device *of_dev)
++static void lowrisc_100MHz_free(struct platform_device *of_dev)
+ {
+   struct resource *iomem = platform_get_resource(of_dev, IORESOURCE_MEM, 0);
+   release_mem_region(iomem->start, resource_size(iomem));
+ }
+ 
+-int lowrisc_100MHz_unregister(struct platform_device *of_dev)
++static int lowrisc_100MHz_unregister(struct platform_device *of_dev)
+ {
+   lowrisc_100MHz_free(of_dev);
+   return 0;
